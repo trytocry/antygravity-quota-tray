@@ -1,0 +1,7 @@
+# Зависимости и артефакты сборки
+node_modules/
+quota-monitor/dist/
+*.exe
+*.log
+.DS_Store
+Thumbs.db
