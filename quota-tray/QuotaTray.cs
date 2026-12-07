@@ -1844,10 +1844,26 @@ namespace AntigravityQuotaTray
             return "agy";
         }
 
-        private static class ConPtyProcess
+        private static class HiddenDesktopProcess
         {
-            [StructLayout(LayoutKind.Sequential)]
-            private struct COORD { public short X, Y; }
+            [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern IntPtr CreateDesktop(string lpszDesktop, IntPtr lpszDevice, IntPtr pDevmode, uint dwFlags, uint dwDesiredAccess, IntPtr lpsa);
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool CloseDesktop(IntPtr hDesktop);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool CreatePipe(out IntPtr hRead, out IntPtr hWrite, ref SECURITY_ATTRIBUTES sa, uint size);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern uint WaitForSingleObject(IntPtr h, uint ms);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool TerminateProcess(IntPtr h, uint exitCode);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool CloseHandle(IntPtr h);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool ReadFile(IntPtr h, byte[] buf, uint toRead, out uint read, IntPtr ov);
 
             [StructLayout(LayoutKind.Sequential)]
             private struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
@@ -1860,130 +1876,65 @@ namespace AntigravityQuotaTray
                 public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
             }
 
-            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-            private struct STARTUPINFOEX
-            {
-                public STARTUPINFO StartupInfo;
-                public IntPtr lpAttributeList;
-            }
-
             [StructLayout(LayoutKind.Sequential)]
             private struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public uint dwProcessId, dwThreadId; }
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern void ClosePseudoConsole(IntPtr hPC);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool CreatePipe(out IntPtr hRead, out IntPtr hWrite, ref SECURITY_ATTRIBUTES sa, uint size);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
-            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-            private static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern uint WaitForSingleObject(IntPtr h, uint ms);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool TerminateProcess(IntPtr h, uint exitCode);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool CloseHandle(IntPtr h);
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool ReadFile(IntPtr h, byte[] buf, uint toRead, out uint read, IntPtr ov);
 
             public static bool TryRun(string exe, string args, int timeoutMs, out string output, out bool timedOut)
             {
                 output = "";
                 timedOut = false;
+                const string deskName = "QuotaTrayHiddenDesk";
+                IntPtr desk = CreateDesktop(deskName, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000u, IntPtr.Zero);
+                if (desk == IntPtr.Zero) return false;
 
-                IntPtr ptyInRead = IntPtr.Zero, ptyInWrite = IntPtr.Zero;
-                IntPtr ptyOutRead = IntPtr.Zero, ptyOutWrite = IntPtr.Zero;
-                IntPtr stdRead = IntPtr.Zero, stdWrite = IntPtr.Zero;
-                IntPtr hPC = IntPtr.Zero, attrList = IntPtr.Zero;
+                IntPtr rOut = IntPtr.Zero, wOut = IntPtr.Zero;
                 IntPtr hProc = IntPtr.Zero, hThread = IntPtr.Zero;
-
                 try
                 {
-                    SECURITY_ATTRIBUTES saNoInherit = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = false };
-                    if (!CreatePipe(out ptyInRead, out ptyInWrite, ref saNoInherit, 0)) return false;
-                    if (!CreatePipe(out ptyOutRead, out ptyOutWrite, ref saNoInherit, 0)) return false;
+                    SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
+                    if (!CreatePipe(out rOut, out wOut, ref sa, 0)) return false;
+                    SetHandleInformation(rOut, 1, 0);
 
-                    int hr = CreatePseudoConsole(new COORD { X = 120, Y = 30 }, ptyInRead, ptyOutWrite, 0, out hPC);
-                    if (hr != 0) return false;
-                    CloseHandle(ptyInRead); ptyInRead = IntPtr.Zero;
-                    CloseHandle(ptyOutWrite); ptyOutWrite = IntPtr.Zero;
-
-                    // Отдельный pipe для чистого stdout/stderr (без ANSI-мусора ConPTY)
-                    SECURITY_ATTRIBUTES saInherit = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
-                    if (!CreatePipe(out stdRead, out stdWrite, ref saInherit, 0)) return false;
-                    SetHandleInformation(stdRead, 1, 0);
-
-                    IntPtr lpSize = IntPtr.Zero;
-                    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
-                    attrList = Marshal.AllocHGlobal(lpSize);
-                    if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) return false;
-                    // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
-                    if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)0x00020016, hPC, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
-                        return false;
-
-                    STARTUPINFOEX siEx = new STARTUPINFOEX();
-                    siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
-                    siEx.StartupInfo.dwFlags = 0x00000100; // STARTF_USESTDHANDLES
-                    siEx.StartupInfo.hStdOutput = stdWrite;
-                    siEx.StartupInfo.hStdError = stdWrite;
-                    siEx.lpAttributeList = attrList;
+                    STARTUPINFO si = new STARTUPINFO();
+                    si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                    si.lpDesktop = deskName;
+                    si.dwFlags = 0x00000101; // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0;      // SW_HIDE
+                    si.hStdOutput = wOut;
+                    si.hStdError = wOut;
 
                     PROCESS_INFORMATION pi;
                     string cmdLine = "\"" + exe + "\" " + args;
-                    // EXTENDED_STARTUPINFO_PRESENT = 0x00080000
-                    if (!CreateProcess(exe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, 0x00080000u, IntPtr.Zero, null, ref siEx, out pi))
+                    if (!CreateProcess(exe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, 0x08000000u /* CREATE_NO_WINDOW */, IntPtr.Zero, null, ref si, out pi))
                         return false;
 
                     hProc = pi.hProcess;
                     hThread = pi.hThread;
-                    CloseHandle(stdWrite); stdWrite = IntPtr.Zero;
-
-                    // Сливаем ConPTY-вывод в фоне, чтобы буфер псевдоконсоли не забился
-                    IntPtr ptyDrain = ptyOutRead;
-                    Thread ptyReader = new Thread(delegate ()
-                    {
-                        byte[] d = new byte[4096];
-                        uint r;
-                        while (ReadFile(ptyDrain, d, (uint)d.Length, out r, IntPtr.Zero) && r > 0) { }
-                    });
-                    ptyReader.IsBackground = true;
-                    ptyReader.Start();
+                    CloseHandle(wOut); wOut = IntPtr.Zero;
 
                     MemoryStream ms = new MemoryStream();
-                    IntPtr stdDrain = stdRead;
-                    Thread stdReader = new Thread(delegate ()
+                    IntPtr pipeRead = rOut;
+                    Thread reader = new Thread(delegate ()
                     {
                         byte[] buf = new byte[4096];
-                        uint r;
-                        while (ReadFile(stdDrain, buf, (uint)buf.Length, out r, IntPtr.Zero) && r > 0)
+                        uint read;
+                        while (ReadFile(pipeRead, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0)
                         {
-                            ms.Write(buf, 0, (int)r);
+                            ms.Write(buf, 0, (int)read);
                         }
                     });
-                    stdReader.IsBackground = true;
-                    stdReader.Start();
+                    reader.IsBackground = true;
+                    reader.Start();
 
                     uint wait = WaitForSingleObject(hProc, (uint)timeoutMs);
                     if (wait != 0)
                     {
                         timedOut = true;
                         TerminateProcess(hProc, 1);
-                        ClosePseudoConsole(hPC); hPC = IntPtr.Zero;
-                        stdReader.Join(1000);
+                        reader.Join(1000);
                         return true;
                     }
-                    ClosePseudoConsole(hPC); hPC = IntPtr.Zero;
-                    stdReader.Join(2000);
-                    ptyReader.Join(500);
+                    reader.Join(2000);
                     output = Encoding.UTF8.GetString(ms.ToArray());
                     return true;
                 }
@@ -1991,14 +1942,9 @@ namespace AntigravityQuotaTray
                 {
                     if (hThread != IntPtr.Zero) CloseHandle(hThread);
                     if (hProc != IntPtr.Zero) CloseHandle(hProc);
-                    if (attrList != IntPtr.Zero) { DeleteProcThreadAttributeList(attrList); Marshal.FreeHGlobal(attrList); }
-                    if (hPC != IntPtr.Zero) ClosePseudoConsole(hPC);
-                    if (ptyInRead != IntPtr.Zero) CloseHandle(ptyInRead);
-                    if (ptyInWrite != IntPtr.Zero) CloseHandle(ptyInWrite);
-                    if (ptyOutRead != IntPtr.Zero) CloseHandle(ptyOutRead);
-                    if (ptyOutWrite != IntPtr.Zero) CloseHandle(ptyOutWrite);
-                    if (stdRead != IntPtr.Zero) CloseHandle(stdRead);
-                    if (stdWrite != IntPtr.Zero) CloseHandle(stdWrite);
+                    if (wOut != IntPtr.Zero) CloseHandle(wOut);
+                    if (rOut != IntPtr.Zero) CloseHandle(rOut);
+                    CloseDesktop(desk);
                 }
             }
         }
@@ -2011,11 +1957,11 @@ namespace AntigravityQuotaTray
             string agyBin = ResolveAgyBinary();
             try
             {
-                // Запускаем agy usage внутри невидимой псевдоконсоли ConPTY:
-                // дочерние процессы наследуют её и не вызывают DcomLaunch / WindowsTerminal.exe.
+                // Запускаем agy usage на скрытом десктопе Windows (при conhost по умолчанию
+                // его дочерний процесс остаётся на этом же скрытом десктопе и не виден на экране).
                 string hiddenOut;
                 bool timedOut;
-                if (ConPtyProcess.TryRun(agyBin, "usage", 25000, out hiddenOut, out timedOut))
+                if (HiddenDesktopProcess.TryRun(agyBin, "usage", 25000, out hiddenOut, out timedOut))
                 {
                     if (timedOut)
                     {
