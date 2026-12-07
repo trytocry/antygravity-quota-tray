@@ -1844,6 +1844,111 @@ namespace AntigravityQuotaTray
             return "agy";
         }
 
+        private static class HiddenDesktopProcess
+        {
+            [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern IntPtr CreateDesktop(string lpszDesktop, IntPtr lpszDevice, IntPtr pDevmode, uint dwFlags, uint dwDesiredAccess, IntPtr lpsa);
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool CloseDesktop(IntPtr hDesktop);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool CreatePipe(out IntPtr hRead, out IntPtr hWrite, ref SECURITY_ATTRIBUTES sa, uint size);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern uint WaitForSingleObject(IntPtr h, uint ms);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool TerminateProcess(IntPtr h, uint exitCode);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool CloseHandle(IntPtr h);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool ReadFile(IntPtr h, byte[] buf, uint toRead, out uint read, IntPtr ov);
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
+
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            private struct STARTUPINFO
+            {
+                public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+                public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+                public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public uint dwProcessId, dwThreadId; }
+
+            public static bool TryRun(string exe, string args, int timeoutMs, out string output, out bool timedOut)
+            {
+                output = "";
+                timedOut = false;
+                const string deskName = "QuotaTrayHiddenDesk";
+                IntPtr desk = CreateDesktop(deskName, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000u, IntPtr.Zero);
+                if (desk == IntPtr.Zero) return false;
+
+                IntPtr rOut = IntPtr.Zero, wOut = IntPtr.Zero;
+                IntPtr hProc = IntPtr.Zero, hThread = IntPtr.Zero;
+                try
+                {
+                    SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
+                    if (!CreatePipe(out rOut, out wOut, ref sa, 0)) return false;
+                    SetHandleInformation(rOut, 1, 0);
+
+                    STARTUPINFO si = new STARTUPINFO();
+                    si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                    si.lpDesktop = deskName;
+                    si.dwFlags = 0x00000101; // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0;      // SW_HIDE
+                    si.hStdOutput = wOut;
+                    si.hStdError = wOut;
+
+                    PROCESS_INFORMATION pi;
+                    string cmdLine = "\"" + exe + "\" " + args;
+                    if (!CreateProcess(exe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, 0x08000000u /* CREATE_NO_WINDOW */, IntPtr.Zero, null, ref si, out pi))
+                        return false;
+
+                    hProc = pi.hProcess;
+                    hThread = pi.hThread;
+                    CloseHandle(wOut); wOut = IntPtr.Zero;
+
+                    MemoryStream ms = new MemoryStream();
+                    IntPtr pipeRead = rOut;
+                    Thread reader = new Thread(delegate ()
+                    {
+                        byte[] buf = new byte[4096];
+                        uint read;
+                        while (ReadFile(pipeRead, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0)
+                        {
+                            ms.Write(buf, 0, (int)read);
+                        }
+                    });
+                    reader.IsBackground = true;
+                    reader.Start();
+
+                    uint wait = WaitForSingleObject(hProc, (uint)timeoutMs);
+                    if (wait != 0)
+                    {
+                        timedOut = true;
+                        TerminateProcess(hProc, 1);
+                        reader.Join(1000);
+                        return true;
+                    }
+                    reader.Join(2000);
+                    output = Encoding.UTF8.GetString(ms.ToArray());
+                    return true;
+                }
+                finally
+                {
+                    if (hThread != IntPtr.Zero) CloseHandle(hThread);
+                    if (hProc != IntPtr.Zero) CloseHandle(hProc);
+                    if (wOut != IntPtr.Zero) CloseHandle(wOut);
+                    if (rOut != IntPtr.Zero) CloseHandle(rOut);
+                    CloseDesktop(desk);
+                }
+            }
+        }
+
         private static QuotaSnapshot FetchQuota()
         {
             QuotaSnapshot snap = new QuotaSnapshot();
@@ -1852,6 +1957,27 @@ namespace AntigravityQuotaTray
             string agyBin = ResolveAgyBinary();
             try
             {
+                // Запускаем agy usage на скрытом десктопе Windows, чтобы его дочерние процессы
+                // не могли открыть видимое окно WindowsTerminal / OpenConsole на основном экране.
+                string hiddenOut;
+                bool timedOut;
+                if (HiddenDesktopProcess.TryRun(agyBin, "usage", 25000, out hiddenOut, out timedOut))
+                {
+                    if (timedOut)
+                    {
+                        snap.Error = "Превышено время ожидания ответа от agy.";
+                        return snap;
+                    }
+                    ParseUsage(hiddenOut ?? "", snap);
+                    if (snap.Groups.Count == 0 && string.IsNullOrEmpty(snap.Error))
+                    {
+                        snap.Error = string.IsNullOrWhiteSpace(hiddenOut)
+                            ? "Команда agy не вернула данных."
+                            : hiddenOut.Trim();
+                    }
+                    return snap;
+                }
+
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = agyBin;
                 psi.Arguments = "usage";

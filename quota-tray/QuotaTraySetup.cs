@@ -12,7 +12,7 @@ namespace AntigravityQuotaTraySetup
     {
         private const string AppId = "AntigravityQuotaTray";
         private const string AppName = "Antigravity Quota Tray";
-        private const string AppVersion = "1.1.0";
+        private const string AppVersion = "1.1.1";
         private const string Publisher = "Antigravity Mods";
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppId;
