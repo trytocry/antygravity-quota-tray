@@ -1854,9 +1854,10 @@ namespace AntigravityQuotaTray
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = agyBin;
-                psi.Arguments = "-p \"/usage\"";
+                psi.Arguments = "usage";
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
